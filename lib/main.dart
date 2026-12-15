@@ -9,11 +9,17 @@ import 'data/api_service.dart';
 import 'data/models.dart';
 import 'navigation/app_navigation.dart';
 import 'payments/subscription_service.dart';
+import 'services/tracked_companies_service.dart';
 import 'widgets/common_widgets.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await dotenv.load(fileName: '.env');
+  try {
+    await TrackedCompaniesService.instance.load();
+  } catch (_) {
+    // Start with an empty tracked list if storage is unavailable.
+  }
   try {
     await SubscriptionService.instance.initialize();
   } catch (_) {
@@ -97,6 +103,9 @@ class _SplashScreenState extends State<SplashScreen> {
   }
 }
 
+/// Dashboard: shows only the companies the user tracks. Data is fetched once
+/// when the screen opens (or the tracked list changes) and when the user taps
+/// refresh. There is no automatic or live updating.
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
 
@@ -106,44 +115,37 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   final ApiService _api = ApiService();
-  late Future<DashboardData> _future;
+  final TrackedCompaniesService _tracked = TrackedCompaniesService.instance;
+  Future<List<QuoteItem>>? _future;
+  String _loadedKey = '';
+  String? _focusSymbol;
 
   @override
   void initState() {
     super.initState();
-    _future = _load();
+    _tracked.companies.addListener(_onTrackedChanged);
+    _reload();
   }
 
-  Future<DashboardData> _load() async {
-    final featuredSymbols = ['AAPL', 'MSFT', 'TSLA', 'NVDA', 'AMZN'];
-    final macroSymbols = ['SPY', 'QQQ', 'DIA', 'IWM', 'TLT'];
-    final allQuotes = await _api.fetchQuotes([
-      ...featuredSymbols,
-      ...macroSymbols,
-    ]);
-    final featured = allQuotes
-        .where((q) => featuredSymbols.contains(q.symbol))
-        .toList();
-    final macro = allQuotes
-        .where((q) => macroSymbols.contains(q.symbol))
-        .toList();
-    final series = await _api.fetchIntradaySeriesMap(
-      featured.map((q) => q.symbol).toList(),
-      points: 24,
-    );
-    final news = await _api.fetchTopNews();
-    final focus = featured.isNotEmpty ? featured.first : null;
-    final focusProfile = focus == null
-        ? null
-        : await _api.fetchCompanyProfile(focus.symbol);
-    return DashboardData(
-      featured: featured,
-      macro: macro,
-      news: news.take(6).toList(),
-      series: series,
-      focus: focus,
-      focusProfile: focusProfile,
-    );
+  @override
+  void dispose() {
+    _tracked.companies.removeListener(_onTrackedChanged);
+    super.dispose();
+  }
+
+  void _onTrackedChanged() {
+    if (_tracked.symbols.join(',') != _loadedKey) {
+      setState(_reload);
+    }
+  }
+
+  void _reload() {
+    final symbols = _tracked.symbols;
+    _loadedKey = symbols.join(',');
+    if (_focusSymbol != null && !symbols.contains(_focusSymbol)) {
+      _focusSymbol = null;
+    }
+    _future = _api.fetchQuotes(symbols);
   }
 
   @override
@@ -153,144 +155,226 @@ class _DashboardScreenState extends State<DashboardScreen> {
         selected: 0,
         child: Padding(
           padding: const EdgeInsets.all(16),
-          child: FutureBuilder<DashboardData>(
-            future: _future,
-            builder: (context, snapshot) {
-              if (snapshot.connectionState != ConnectionState.done) {
-                return const Center(child: CircularProgressIndicator());
-              }
-              if (snapshot.hasError) {
-                return _ErrorState(
-                  title: 'Dashboard failed to load',
-                  details: '${snapshot.error}',
-                  onRetry: () => setState(() => _future = _load()),
-                );
-              }
-              final data = snapshot.data!;
-              return Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  const TopBar(title: 'Dashboard'),
-                  const SizedBox(height: 14),
-                  Expanded(
-                    child: LayoutBuilder(
-                      builder: (context, c) {
-                        final wide = c.maxWidth >= 1150;
-                        if (wide) {
-                          return Row(
-                            children: [
-                              Expanded(
-                                child: FeaturedCard(items: data.featured),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(child: FeaturedCard(items: data.macro)),
-                              const SizedBox(width: 12),
-                              Expanded(child: _FocusPanel(data: data)),
-                            ],
-                          );
-                        }
-                        return ListView(
-                          children: [
-                            SizedBox(
-                              height: 300,
-                              child: FeaturedCard(items: data.featured),
-                            ),
-                            const SizedBox(height: 12),
-                            SizedBox(
-                              height: 300,
-                              child: FeaturedCard(items: data.macro),
-                            ),
-                            const SizedBox(height: 12),
-                            _FocusPanel(data: data),
-                          ],
-                        );
-                      },
-                    ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              TopBar(
+                title: 'My Companies',
+                actions: [
+                  IconButton(
+                    tooltip: 'Refresh',
+                    icon: const Icon(Icons.refresh),
+                    onPressed: _tracked.symbols.isEmpty
+                        ? null
+                        : () => setState(_reload),
+                  ),
+                  IconButton(
+                    tooltip: 'Manage tracked companies',
+                    icon: const Icon(Icons.tune),
+                    onPressed: () => AppNavigation.go(context, 3),
                   ),
                 ],
-              );
-            },
+              ),
+              const SizedBox(height: 14),
+              Expanded(child: _buildBody(context)),
+            ],
           ),
         ),
       ),
     );
   }
+
+  Widget _buildBody(BuildContext context) {
+    if (_tracked.symbols.isEmpty) {
+      return _EmptyTracking(
+        message:
+            'You are not tracking any companies yet. Add the companies you care about and LAYMARKS will show only those.',
+        onAdd: () => AppNavigation.go(context, 3),
+      );
+    }
+    return FutureBuilder<List<QuoteItem>>(
+      future: _future,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Center(child: CircularProgressIndicator());
+        }
+        if (snapshot.hasError) {
+          return _ErrorState(
+            title: 'Could not load your companies',
+            details: '${snapshot.error}',
+            onRetry: () => setState(_reload),
+          );
+        }
+        final quotes = snapshot.data ?? [];
+        final focusSymbol =
+            _focusSymbol ?? (quotes.isNotEmpty ? quotes.first.symbol : null);
+        final focus = quotes
+            .where((q) => q.symbol == focusSymbol)
+            .cast<QuoteItem?>()
+            .firstWhere((_) => true, orElse: () => null);
+
+        final list = GlassPanel(
+          child: ListView.separated(
+            itemCount: quotes.length,
+            separatorBuilder: (_, index) => const Divider(),
+            itemBuilder: (context, index) {
+              final item = quotes[index];
+              return ListTile(
+                contentPadding: EdgeInsets.zero,
+                selected: item.symbol == focusSymbol,
+                title: Text('${item.name} (${item.symbol})'),
+                subtitle: Text('Vol ${item.volume.toStringAsFixed(0)}'),
+                onTap: () => setState(() => _focusSymbol = item.symbol),
+                trailing: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [
+                    Text('\$${item.price.toStringAsFixed(2)}'),
+                    Text(
+                      '${item.changesPercentage.toStringAsFixed(2)}%',
+                      style: TextStyle(
+                        color: item.change >= 0 ? Colors.green : Colors.red,
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            },
+          ),
+        );
+        final panel = _FocusPanel(
+          key: ValueKey(focus?.symbol),
+          api: _api,
+          focus: focus,
+        );
+
+        return LayoutBuilder(
+          builder: (context, c) {
+            if (c.maxWidth >= 900) {
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(child: list),
+                  const SizedBox(width: 12),
+                  Expanded(child: panel),
+                ],
+              );
+            }
+            return ListView(
+              children: [
+                SizedBox(height: 320, child: list),
+                const SizedBox(height: 12),
+                panel,
+              ],
+            );
+          },
+        );
+      },
+    );
+  }
 }
 
-class _FocusPanel extends StatelessWidget {
-  const _FocusPanel({required this.data});
+class _FocusPanel extends StatefulWidget {
+  const _FocusPanel({super.key, required this.api, required this.focus});
 
-  final DashboardData data;
+  final ApiService api;
+  final QuoteItem? focus;
+
+  @override
+  State<_FocusPanel> createState() => _FocusPanelState();
+}
+
+class _FocusPanelState extends State<_FocusPanel> {
+  Future<CompanyProfile?>? _profile;
+
+  @override
+  void initState() {
+    super.initState();
+    final focus = widget.focus;
+    if (focus != null) _profile = widget.api.fetchCompanyProfile(focus.symbol);
+  }
 
   @override
   Widget build(BuildContext context) {
-    final focus = data.focus;
-    final profile = data.focusProfile;
+    final focus = widget.focus;
     return ValueListenableBuilder<bool>(
       valueListenable: SubscriptionService.instance.isPremium,
       builder: (context, premium, _) {
         return GlassPanel(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(
-                'Focus company',
-                style: Theme.of(
-                  context,
-                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w700),
-              ),
-              const SizedBox(height: 12),
-              if (focus == null)
-                const Text('No quote available')
-              else ...[
-                Text('${focus.name} (${focus.symbol})'),
-                const SizedBox(height: 6),
-                Text('\$${focus.price.toStringAsFixed(2)}'),
-                Text('Change ${focus.changesPercentage.toStringAsFixed(2)}%'),
-              ],
-              const SizedBox(height: 16),
-              if (profile != null) ...[
-                Text(
-                  profile.industry.isEmpty
-                      ? 'Industry unavailable'
-                      : profile.industry,
-                ),
-                const SizedBox(height: 4),
-                Text(profile.website.isEmpty ? '' : profile.website),
-                if (!premium) ...[
-                  const SizedBox(height: 12),
+          child: FutureBuilder<CompanyProfile?>(
+            future: _profile,
+            builder: (context, snapshot) {
+              final profile = snapshot.data;
+              return Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
                   Text(
-                    'Premium unlocks CEO, valuation and 52-week range.',
-                    style: Theme.of(context).textTheme.bodySmall?.copyWith(
-                      color: Theme.of(
-                        context,
-                      ).colorScheme.onSurface.withValues(alpha: 0.7),
+                    'Company details',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
                     ),
                   ),
-                  const SizedBox(height: 10),
-                  FilledButton(
-                    onPressed: () =>
-                        SubscriptionService.instance.presentPaywall(context),
-                    child: const Text('Upgrade to Premium'),
-                  ),
-                ] else ...[
                   const SizedBox(height: 12),
-                  Text('Sector: ${profile.sector}'),
-                  const SizedBox(height: 6),
-                  Text('CEO: ${profile.ceo}'),
-                  const SizedBox(height: 6),
-                  Text('Market Cap: \$${profile.marketCap.toStringAsFixed(0)}'),
-                  const SizedBox(height: 6),
-                  Text('P/E: ${profile.pe.toStringAsFixed(2)}'),
-                  const SizedBox(height: 6),
-                  Text('EPS: ${profile.eps.toStringAsFixed(2)}'),
-                  const SizedBox(height: 6),
-                  Text(
-                    '52-week: \$${profile.yearLow.toStringAsFixed(2)} - \$${profile.yearHigh.toStringAsFixed(2)}',
-                  ),
+                  if (focus == null)
+                    const Text('No quote available')
+                  else ...[
+                    Text('${focus.name} (${focus.symbol})'),
+                    const SizedBox(height: 6),
+                    Text('\$${focus.price.toStringAsFixed(2)}'),
+                    Text(
+                      'Change ${focus.changesPercentage.toStringAsFixed(2)}%',
+                    ),
+                  ],
+                  const SizedBox(height: 16),
+                  if (snapshot.connectionState == ConnectionState.waiting)
+                    const LinearProgressIndicator()
+                  else if (profile != null) ...[
+                    Text(
+                      profile.industry.isEmpty
+                          ? 'Industry unavailable'
+                          : profile.industry,
+                    ),
+                    const SizedBox(height: 4),
+                    Text(profile.website),
+                    if (!premium) ...[
+                      const SizedBox(height: 12),
+                      Text(
+                        'Premium unlocks CEO, valuation and 52-week range.',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(
+                            context,
+                          ).colorScheme.onSurface.withValues(alpha: 0.7),
+                        ),
+                      ),
+                      const SizedBox(height: 10),
+                      FilledButton(
+                        onPressed: () => SubscriptionService.instance
+                            .presentPaywall(context),
+                        child: const Text('Upgrade to Premium'),
+                      ),
+                    ] else ...[
+                      const SizedBox(height: 12),
+                      Text('Sector: ${profile.sector}'),
+                      const SizedBox(height: 6),
+                      Text('CEO: ${profile.ceo}'),
+                      const SizedBox(height: 6),
+                      Text(
+                        'Market Cap: \$${profile.marketCap.toStringAsFixed(0)}',
+                      ),
+                      const SizedBox(height: 6),
+                      Text('P/E: ${profile.pe.toStringAsFixed(2)}'),
+                      const SizedBox(height: 6),
+                      Text('EPS: ${profile.eps.toStringAsFixed(2)}'),
+                      const SizedBox(height: 6),
+                      Text(
+                        '52-week: \$${profile.yearLow.toStringAsFixed(2)} - \$${profile.yearHigh.toStringAsFixed(2)}',
+                      ),
+                    ],
+                  ],
                 ],
-              ],
-            ],
+              );
+            },
           ),
         );
       },
@@ -298,6 +382,7 @@ class _FocusPanel extends StatelessWidget {
   }
 }
 
+/// News for the tracked companies only. Loaded on open and on refresh.
 class NewsScreen extends StatefulWidget {
   const NewsScreen({super.key});
 
@@ -307,12 +392,17 @@ class NewsScreen extends StatefulWidget {
 
 class _NewsScreenState extends State<NewsScreen> {
   final ApiService _api = ApiService();
+  final TrackedCompaniesService _tracked = TrackedCompaniesService.instance;
   late Future<List<NewsArticle>> _future;
 
   @override
   void initState() {
     super.initState();
-    _future = _api.fetchTopNews();
+    _reload();
+  }
+
+  void _reload() {
+    _future = _api.fetchCompanyNews(_tracked.symbols);
   }
 
   @override
@@ -324,99 +414,119 @@ class _NewsScreenState extends State<NewsScreen> {
           padding: const EdgeInsets.all(16),
           child: Column(
             children: [
-              const TopBar(title: 'Market News'),
+              TopBar(
+                title: 'Company News',
+                actions: [
+                  IconButton(
+                    tooltip: 'Refresh',
+                    icon: const Icon(Icons.refresh),
+                    onPressed: _tracked.symbols.isEmpty
+                        ? null
+                        : () => setState(_reload),
+                  ),
+                ],
+              ),
               const SizedBox(height: 14),
               Expanded(
-                child: FutureBuilder<List<NewsArticle>>(
-                  future: _future,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState != ConnectionState.done) {
-                      return const Center(child: CircularProgressIndicator());
-                    }
-                    if (snapshot.hasError) {
-                      return _ErrorState(
-                        title: 'News failed to load',
-                        details: '${snapshot.error}',
-                        onRetry: () =>
-                            setState(() => _future = _api.fetchTopNews()),
-                      );
-                    }
-                    final news = snapshot.data ?? [];
-                    if (news.isEmpty) {
-                      return const Center(child: Text('No articles available'));
-                    }
-                    return ValueListenableBuilder<bool>(
-                      valueListenable: SubscriptionService.instance.isPremium,
-                      builder: (context, premium, _) {
-                        const int freeLimit = 12;
-                        final int limit = premium
-                            ? news.length
-                            : news.length.clamp(0, freeLimit);
-                        final visible = news.take(limit).toList();
-
-                        return Column(
-                          children: [
-                            if (!premium && news.length > visible.length) ...[
-                              Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: Row(
-                                  children: [
-                                    Expanded(
-                                      child: Text(
-                                        'Upgrade to Premium to unlock more news articles.',
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodySmall
-                                            ?.copyWith(
-                                              color: Theme.of(context)
-                                                  .colorScheme
-                                                  .onSurface
-                                                  .withValues(alpha: 0.7),
-                                            ),
-                                      ),
-                                    ),
-                                    FilledButton(
-                                      onPressed: () => SubscriptionService
-                                          .instance
-                                          .presentPaywall(context),
-                                      child: const Text('Upgrade'),
-                                    ),
-                                  ],
-                                ),
+                child: _tracked.symbols.isEmpty
+                    ? _EmptyTracking(
+                        message:
+                            'News here only covers the companies you track. Add a company to see its news.',
+                        onAdd: () => AppNavigation.go(context, 3),
+                      )
+                    : FutureBuilder<List<NewsArticle>>(
+                        future: _future,
+                        builder: (context, snapshot) {
+                          if (snapshot.connectionState !=
+                              ConnectionState.done) {
+                            return const Center(
+                              child: CircularProgressIndicator(),
+                            );
+                          }
+                          if (snapshot.hasError) {
+                            return _ErrorState(
+                              title: 'News failed to load',
+                              details: '${snapshot.error}',
+                              onRetry: () => setState(_reload),
+                            );
+                          }
+                          final news = snapshot.data ?? [];
+                          if (news.isEmpty) {
+                            return const Center(
+                              child: Text(
+                                'No recent articles for your companies',
                               ),
-                            ],
-                            Expanded(
-                              child: GridView.builder(
-                                gridDelegate:
-                                    const SliverGridDelegateWithMaxCrossAxisExtent(
-                                      maxCrossAxisExtent: 440,
-                                      childAspectRatio: 1.3,
-                                      crossAxisSpacing: 12,
-                                      mainAxisSpacing: 12,
-                                    ),
-                                itemCount: visible.length,
-                                itemBuilder: (context, index) {
-                                  final article = visible[index];
-                                  return NewsCard(
-                                    article: article,
-                                    onOpen: () => _openUrl(article.url),
-                                    onDetails: () =>
-                                        _showDetails(context, article),
-                                  );
-                                },
-                              ),
-                            ),
-                          ],
-                        );
-                      },
-                    );
-                  },
-                ),
+                            );
+                          }
+                          return _buildNews(context, news);
+                        },
+                      ),
               ),
             ],
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildNews(BuildContext context, List<NewsArticle> news) {
+    return ValueListenableBuilder<bool>(
+      valueListenable: SubscriptionService.instance.isPremium,
+      builder: (context, premium, _) {
+        const int freeLimit = 12;
+        final int limit = premium
+            ? news.length
+            : news.length.clamp(0, freeLimit);
+        final visible = news.take(limit).toList();
+
+        return Column(
+          children: [
+            if (!premium && news.length > visible.length) ...[
+              Padding(
+                padding: const EdgeInsets.only(bottom: 10),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        'Upgrade to Premium to unlock more news articles.',
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(
+                            context,
+                          ).colorScheme.onSurface.withValues(alpha: 0.7),
+                        ),
+                      ),
+                    ),
+                    FilledButton(
+                      onPressed: () =>
+                          SubscriptionService.instance.presentPaywall(context),
+                      child: const Text('Upgrade'),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+            Expanded(
+              child: GridView.builder(
+                gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                  maxCrossAxisExtent: 440,
+                  childAspectRatio: 1.3,
+                  crossAxisSpacing: 12,
+                  mainAxisSpacing: 12,
+                ),
+                itemCount: visible.length,
+                itemBuilder: (context, index) {
+                  final article = visible[index];
+                  return NewsCard(
+                    article: article,
+                    onOpen: () => _openUrl(article.url),
+                    onDetails: () => _showDetails(context, article),
+                  );
+                },
+              ),
+            ),
+          ],
+        );
+      },
     );
   }
 
@@ -452,6 +562,8 @@ class _NewsScreenState extends State<NewsScreen> {
   }
 }
 
+/// Companies: search for a company and track it. Nothing loads until the
+/// user searches.
 class CompaniesScreen extends StatefulWidget {
   const CompaniesScreen({super.key});
 
@@ -461,14 +573,6 @@ class CompaniesScreen extends StatefulWidget {
 
 class _CompaniesScreenState extends State<CompaniesScreen> {
   final ApiService _api = ApiService();
-  late Future<List<CompanySearchItem>> _future;
-  String _lastQuery = '';
-
-  @override
-  void initState() {
-    super.initState();
-    _future = _api.fetchAllListings();
-  }
 
   @override
   Widget build(BuildContext context) {
@@ -479,109 +583,70 @@ class _CompaniesScreenState extends State<CompaniesScreen> {
           padding: const EdgeInsets.all(16),
           child: Column(
             children: [
-              TopBar(
-                title: 'Companies',
-                onSearch: (q) {
-                  final query = q.trim();
-                  if (query.isEmpty) {
-                    setState(() {
-                      _lastQuery = '';
-                      _future = _api.fetchAllListings();
-                    });
-                    return;
-                  }
-                  setState(() {
-                    _lastQuery = query;
-                    _future = _api.searchCompanies(query);
-                  });
-                },
+              const TopBar(title: 'Find Companies'),
+              const SizedBox(height: 14),
+              Expanded(child: _CompanySearch(api: _api)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// Tracking: the setting where users choose which companies to follow.
+class SavedScreen extends StatefulWidget {
+  const SavedScreen({super.key});
+
+  @override
+  State<SavedScreen> createState() => _SavedScreenState();
+}
+
+class _SavedScreenState extends State<SavedScreen> {
+  final ApiService _api = ApiService();
+
+  @override
+  Widget build(BuildContext context) {
+    return AppBackdrop(
+      child: ResponsiveScaffold(
+        selected: 3,
+        child: Padding(
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const TopBar(title: 'Tracked Companies'),
+              const SizedBox(height: 6),
+              Text(
+                'LAYMARKS only shows prices and news for the companies listed here.',
+                style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                  color: Theme.of(
+                    context,
+                  ).colorScheme.onSurface.withValues(alpha: 0.7),
+                ),
               ),
               const SizedBox(height: 14),
               Expanded(
-                child: FutureBuilder<List<CompanySearchItem>>(
-                  future: _future,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState != ConnectionState.done) {
-                      return const Center(child: CircularProgressIndicator());
-                    }
-                    if (snapshot.hasError) {
-                      return _ErrorState(
-                        title: 'Company data failed to load',
-                        details: '${snapshot.error}',
-                        onRetry: () => setState(() {
-                          _future = _lastQuery.isEmpty
-                              ? _api.fetchAllListings()
-                              : _api.searchCompanies(_lastQuery);
-                        }),
+                child: LayoutBuilder(
+                  builder: (context, c) {
+                    final tracked = const _TrackedList();
+                    final search = _CompanySearch(api: _api);
+                    if (c.maxWidth >= 900) {
+                      return Row(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Expanded(child: tracked),
+                          const SizedBox(width: 12),
+                          Expanded(child: search),
+                        ],
                       );
                     }
-                    final items = snapshot.data ?? [];
-                    return ValueListenableBuilder<bool>(
-                      valueListenable: SubscriptionService.instance.isPremium,
-                      builder: (context, premium, _) {
-                        const int freeLimit = 120;
-                        final int limit = premium
-                            ? items.length
-                            : items.length.clamp(0, freeLimit);
-                        final visible = items.take(limit).toList();
-
-                        final bool truncated =
-                            !premium && items.length > visible.length;
-
-                        return GlassPanel(
-                          child: Column(
-                            children: [
-                              if (truncated) ...[
-                                Padding(
-                                  padding: const EdgeInsets.only(bottom: 10),
-                                  child: Row(
-                                    children: [
-                                      Expanded(
-                                        child: Text(
-                                          'Upgrade to Premium to unlock more company results.',
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .bodySmall
-                                              ?.copyWith(
-                                                color: Theme.of(context)
-                                                    .colorScheme
-                                                    .onSurface
-                                                    .withValues(alpha: 0.7),
-                                              ),
-                                        ),
-                                      ),
-                                      FilledButton(
-                                        onPressed: () => SubscriptionService
-                                            .instance
-                                            .presentPaywall(context),
-                                        child: const Text('Upgrade'),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ],
-                              Expanded(
-                                child: ListView.separated(
-                                  itemCount: visible.length,
-                                  separatorBuilder: (_, index) =>
-                                      const Divider(),
-                                  itemBuilder: (context, index) {
-                                    final item = visible[index];
-                                    return ListTile(
-                                      title: Text(
-                                        '${item.name} (${item.symbol})',
-                                      ),
-                                      subtitle: Text(item.exchange),
-                                      onTap: () =>
-                                          _showCompanyDetails(context, item),
-                                    );
-                                  },
-                                ),
-                              ),
-                            ],
-                          ),
-                        );
-                      },
+                    return Column(
+                      children: [
+                        Expanded(child: tracked),
+                        const SizedBox(height: 12),
+                        Expanded(child: search),
+                      ],
                     );
                   },
                 ),
@@ -592,24 +657,167 @@ class _CompaniesScreenState extends State<CompaniesScreen> {
       ),
     );
   }
+}
 
-  Future<void> _showCompanyDetails(
-    BuildContext context,
-    CompanySearchItem item,
-  ) async {
-    final profile = await _api.fetchCompanyProfile(item.symbol);
-    final quote = await _api.fetchQuote(item.symbol);
-    if (!context.mounted) return;
-    final priceText = quote == null
-        ? 'N/A'
-        : '\$${quote.price.toStringAsFixed(2)}';
-    final bool premium = SubscriptionService.instance.isPremium.value;
-    showDialog<void>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text('${item.name} (${item.symbol})'),
-        content: SizedBox(
-          width: 420,
+class _TrackedList extends StatelessWidget {
+  const _TrackedList();
+
+  @override
+  Widget build(BuildContext context) {
+    final service = TrackedCompaniesService.instance;
+    return GlassPanel(
+      child: ValueListenableBuilder<List<TrackedCompany>>(
+        valueListenable: service.companies,
+        builder: (context, companies, _) {
+          if (companies.isEmpty) {
+            return const Center(
+              child: Text('No companies yet. Search to add one.'),
+            );
+          }
+          return ListView.separated(
+            itemCount: companies.length,
+            separatorBuilder: (_, index) => const Divider(),
+            itemBuilder: (context, index) {
+              final company = companies[index];
+              return ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(company.name),
+                subtitle: Text(company.symbol),
+                trailing: IconButton(
+                  tooltip: 'Stop tracking',
+                  icon: const Icon(Icons.remove_circle_outline),
+                  onPressed: () => service.remove(company.symbol),
+                ),
+              );
+            },
+          );
+        },
+      ),
+    );
+  }
+}
+
+/// Search box with results; each result can be tracked or untracked.
+class _CompanySearch extends StatefulWidget {
+  const _CompanySearch({required this.api});
+
+  final ApiService api;
+
+  @override
+  State<_CompanySearch> createState() => _CompanySearchState();
+}
+
+class _CompanySearchState extends State<_CompanySearch> {
+  Future<List<CompanySearchItem>>? _future;
+  String _query = '';
+
+  void _search(String q) {
+    final query = q.trim();
+    setState(() {
+      _query = query;
+      _future = query.isEmpty ? null : widget.api.searchCompanies(query);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final service = TrackedCompaniesService.instance;
+    return GlassPanel(
+      child: Column(
+        children: [
+          TextField(
+            onSubmitted: _search,
+            textInputAction: TextInputAction.search,
+            decoration: const InputDecoration(
+              hintText: 'Search by company name or ticker...',
+              prefixIcon: Icon(Icons.search),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Expanded(
+            child: _future == null
+                ? const Center(
+                    child: Text('Search for a company to track it.'),
+                  )
+                : FutureBuilder<List<CompanySearchItem>>(
+                    future: _future,
+                    builder: (context, snapshot) {
+                      if (snapshot.connectionState != ConnectionState.done) {
+                        return const Center(child: CircularProgressIndicator());
+                      }
+                      if (snapshot.hasError) {
+                        return _ErrorState(
+                          title: 'Search failed',
+                          details: '${snapshot.error}',
+                          onRetry: () => _search(_query),
+                        );
+                      }
+                      final items = snapshot.data ?? [];
+                      if (items.isEmpty) {
+                        return Center(child: Text('No results for "$_query"'));
+                      }
+                      return ValueListenableBuilder<List<TrackedCompany>>(
+                        valueListenable: service.companies,
+                        builder: (context, _, _) => ListView.separated(
+                          itemCount: items.length,
+                          separatorBuilder: (_, index) => const Divider(),
+                          itemBuilder: (context, index) {
+                            final item = items[index];
+                            final tracked = service.isTracked(item.symbol);
+                            return ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: Text('${item.name} (${item.symbol})'),
+                              subtitle: Text(item.exchange),
+                              onTap: () => _showCompanyDetails(
+                                context,
+                                widget.api,
+                                item,
+                              ),
+                              trailing: tracked
+                                  ? OutlinedButton.icon(
+                                      onPressed: () =>
+                                          service.remove(item.symbol),
+                                      icon: const Icon(Icons.check),
+                                      label: const Text('Tracking'),
+                                    )
+                                  : FilledButton.icon(
+                                      onPressed: () =>
+                                          service.add(item.symbol, item.name),
+                                      icon: const Icon(Icons.add),
+                                      label: const Text('Track'),
+                                    ),
+                            );
+                          },
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+Future<void> _showCompanyDetails(
+  BuildContext context,
+  ApiService api,
+  CompanySearchItem item,
+) async {
+  final profile = await api.fetchCompanyProfile(item.symbol);
+  final quote = await api.fetchQuote(item.symbol);
+  if (!context.mounted) return;
+  final priceText = quote == null
+      ? 'N/A'
+      : '\$${quote.price.toStringAsFixed(2)}';
+  final bool premium = SubscriptionService.instance.isPremium.value;
+  showDialog<void>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: Text('${item.name} (${item.symbol})'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -653,94 +861,59 @@ class _CompaniesScreenState extends State<CompaniesScreen> {
             ],
           ),
         ),
-        actions: [
-          if (!premium)
-            FilledButton(
-              onPressed: () async {
-                await SubscriptionService.instance.presentPaywall(context);
-                if (context.mounted) Navigator.of(context).pop();
-              },
-              child: const Text('Upgrade to Premium'),
-            ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('Close'),
-          ),
-          if (!premium)
-            TextButton(
-              onPressed: () async {
-                await SubscriptionService.instance.restorePurchases();
-                if (context.mounted) Navigator.of(context).pop();
-              },
-              child: const Text('Restore'),
-            ),
-        ],
       ),
-    );
-  }
+      actions: [
+        ValueListenableBuilder<List<TrackedCompany>>(
+          valueListenable: TrackedCompaniesService.instance.companies,
+          builder: (context, _, _) {
+            final service = TrackedCompaniesService.instance;
+            final tracked = service.isTracked(item.symbol);
+            return TextButton(
+              onPressed: () => service.toggle(item.symbol, item.name),
+              child: Text(tracked ? 'Stop tracking' : 'Track'),
+            );
+          },
+        ),
+        if (!premium)
+          FilledButton(
+            onPressed: () async {
+              await SubscriptionService.instance.presentPaywall(context);
+              if (context.mounted) Navigator.of(context).pop();
+            },
+            child: const Text('Upgrade to Premium'),
+          ),
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Close'),
+        ),
+      ],
+    ),
+  );
 }
 
-class SavedScreen extends StatefulWidget {
-  const SavedScreen({super.key});
+class _EmptyTracking extends StatelessWidget {
+  const _EmptyTracking({required this.message, required this.onAdd});
 
-  @override
-  State<SavedScreen> createState() => _SavedScreenState();
-}
-
-class _SavedScreenState extends State<SavedScreen> {
-  final ApiService _api = ApiService();
-  late Future<List<NewsArticle>> _future;
-
-  @override
-  void initState() {
-    super.initState();
-    _future = _api.fetchCompanyNews();
-  }
+  final String message;
+  final VoidCallback onAdd;
 
   @override
   Widget build(BuildContext context) {
-    return AppBackdrop(
-      child: ResponsiveScaffold(
-        selected: 3,
-        child: Padding(
-          padding: const EdgeInsets.all(16),
+    return Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 460),
+        child: GlassPanel(
           child: Column(
+            mainAxisSize: MainAxisSize.min,
             children: [
-              const TopBar(title: 'Saved / Watchlist Feed'),
+              const Icon(Icons.star_border_rounded, size: 40),
+              const SizedBox(height: 10),
+              Text(message, textAlign: TextAlign.center),
               const SizedBox(height: 14),
-              Expanded(
-                child: FutureBuilder<List<NewsArticle>>(
-                  future: _future,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState != ConnectionState.done) {
-                      return const Center(child: CircularProgressIndicator());
-                    }
-                    if (snapshot.hasError) {
-                      return _ErrorState(
-                        title: 'Feed failed to load',
-                        details: '${snapshot.error}',
-                        onRetry: () =>
-                            setState(() => _future = _api.fetchCompanyNews()),
-                      );
-                    }
-                    final articles = snapshot.data ?? [];
-                    return GlassPanel(
-                      child: ListView.separated(
-                        itemCount: articles.length,
-                        separatorBuilder: (_, index) => const Divider(),
-                        itemBuilder: (context, index) {
-                          final article = articles[index];
-                          return ListTile(
-                            title: Text(article.title),
-                            subtitle: Text(
-                              '${article.source} - ${article.publishedAt}',
-                            ),
-                          );
-                        },
-                      ),
-                    );
-                  },
-                ),
+              FilledButton.icon(
+                onPressed: onAdd,
+                icon: const Icon(Icons.add),
+                label: const Text('Add companies'),
               ),
             ],
           ),

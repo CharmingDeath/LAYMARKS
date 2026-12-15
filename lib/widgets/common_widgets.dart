@@ -5,6 +5,8 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../data/models.dart';
 import '../navigation/app_navigation.dart';
+import 'feedback_form.dart';
+import 'inbox_screen.dart';
 
 class AppBackdrop extends StatelessWidget {
   const AppBackdrop({super.key, required this.child});
@@ -84,8 +86,8 @@ class ResponsiveScaffold extends StatelessWidget {
                   label: 'Companies',
                 ),
                 BottomNavigationBarItem(
-                  icon: Icon(Icons.bookmark_border_rounded),
-                  label: 'Saved',
+                  icon: Icon(Icons.star_border_rounded),
+                  label: 'Tracking',
                 ),
               ],
             ),
@@ -121,8 +123,8 @@ class SideRail extends StatelessWidget {
           label: Text('Companies'),
         ),
         NavigationRailDestination(
-          icon: Icon(Icons.bookmark_border_rounded),
-          label: Text('Saved'),
+          icon: Icon(Icons.star_border_rounded),
+          label: Text('Tracking'),
         ),
       ],
       trailing: Expanded(
@@ -140,10 +142,16 @@ class SideRail extends StatelessWidget {
 }
 
 class TopBar extends StatelessWidget {
-  const TopBar({super.key, required this.title, this.onSearch});
+  const TopBar({
+    super.key,
+    required this.title,
+    this.onSearch,
+    this.actions = const [],
+  });
 
   final String title;
   final ValueChanged<String>? onSearch;
+  final List<Widget> actions;
 
   @override
   Widget build(BuildContext context) {
@@ -156,6 +164,7 @@ class TopBar extends StatelessWidget {
           ).textTheme.headlineSmall?.copyWith(fontWeight: FontWeight.w700),
         ),
         const Spacer(),
+        ...actions,
         if (onSearch != null)
           SizedBox(
             width: 280,
@@ -291,31 +300,47 @@ class ContactDialog {
   static void show(BuildContext context) {
     showDialog<void>(
       context: context,
-      builder: (context) => AlertDialog(
+      builder: (ctx) => AlertDialog(
         title: const Text('Contact'),
-        content: const Column(
+        contentPadding: const EdgeInsets.symmetric(vertical: 8),
+        content: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Text('Email: joshuadsouza069@gmail.com'),
-            SizedBox(height: 8),
-            Text('Instagram: instagram.com/__josh_24_/'),
-            SizedBox(height: 8),
-            Text('Phone: +44 7918689804'),
+            _ContactRow(
+              icon: Icons.forum_outlined,
+              label: 'My inbox',
+              onTap: () {
+                Navigator.of(ctx).pop();
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const InboxScreen(),
+                  ),
+                );
+              },
+            ),
+            _ContactRow(
+              icon: Icons.feedback_outlined,
+              label: 'Send feedback',
+              onTap: () {
+                Navigator.of(ctx).pop();
+                Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => const FeedbackScreen(),
+                  ),
+                );
+              },
+            ),
+            const Divider(height: 1),
+            _ContactRow(
+              icon: Icons.email_outlined,
+              label: 'joshuadsouza069@gmail.com',
+              onTap: () => _launchUrl('mailto:joshuadsouza069@gmail.com'),
+            ),
           ],
         ),
         actions: [
           TextButton(
-            onPressed: () => _launchUrl('mailto:joshuadsouza069@gmail.com'),
-            child: const Text('Email'),
-          ),
-          TextButton(
-            onPressed: () =>
-                _launchUrl('https://www.instagram.com/__josh_24_/'),
-            child: const Text('Instagram'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
+            onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('Close'),
           ),
         ],
@@ -328,5 +353,45 @@ class ContactDialog {
     if (uri != null) {
       await launchUrl(uri, mode: LaunchMode.externalApplication);
     }
+  }
+}
+
+class _ContactRow extends StatelessWidget {
+  const _ContactRow({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return InkWell(
+      onTap: onTap,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+        child: Row(
+          children: [
+            Icon(icon, size: 20, color: scheme.primary),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Text(
+                label,
+                style: Theme.of(context).textTheme.bodyMedium,
+              ),
+            ),
+            Icon(
+              Icons.chevron_right,
+              size: 18,
+              color: scheme.onSurface.withValues(alpha: 0.4),
+            ),
+          ],
+        ),
+      ),
+    );
   }
 }

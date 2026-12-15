@@ -119,9 +119,13 @@ class ApiService {
     return _dedupeArticles(articles.map((item) => NewsArticle.fromNewsApi(item)).toList());
   }
 
-  Future<List<NewsArticle>> fetchCompanyNews() async {
+  /// News for the given company symbols only.
+  Future<List<NewsArticle>> fetchCompanyNews(List<String> symbols) async {
+    if (symbols.isEmpty) return [];
     if (_useProxy) {
-      final uri = Uri.parse('$_proxyBase/news/company');
+      final uri = Uri.parse('$_proxyBase/news/company').replace(
+        queryParameters: {'symbols': symbols.join(',')},
+      );
       final response = await http.get(uri);
       if (response.statusCode != 200) {
         throw Exception('Proxy company news error: ${response.statusCode}');
@@ -131,8 +135,7 @@ class ApiService {
       return _dedupeArticles(articles.map((item) => NewsArticle.fromMarketaux(item)).toList());
     }
     if (_provider == DataProvider.financialModelingPrep) {
-      final tickers =
-          'AAPL,MSFT,TSLA,NVDA,BLK,AMZN,META,GOOGL,BRK.A,BRK.B,JPM,V,MA,TSM,ORCL,IBM,INTC,AMD,BABA,AVGO,ADBE,CRM,CSCO,NFLX,PEP,KO,DIS,NKE,ABNB';
+      final tickers = symbols.join(',');
       final List<Uri> candidates = [
         Uri.parse('$_fmpStableBase/stock-news').replace(queryParameters: {
           'tickers': tickers,
@@ -168,7 +171,7 @@ class ApiService {
 
     final int page = _newsPageSeed(offset: 3);
     final uri = Uri.parse('$_newsBase/everything').replace(queryParameters: {
-      'q': '(AAPL OR Apple OR MSFT OR Microsoft OR TSLA OR Tesla OR NVDA OR NVIDIA OR BLK OR BlackRock OR earnings OR guidance OR revenue)',
+      'q': '(${symbols.join(' OR ')})',
       'language': 'en',
       'pageSize': '40',
       'page': '$page',
